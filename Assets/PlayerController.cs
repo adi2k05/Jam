@@ -1,182 +1,195 @@
 using UnityEngine;
 
-[RequireComponent(typeof(CharacterController))]
+// REQUIRE Rigidbody, not CharacterController
+[RequireComponent(typeof(Rigidbody))]
 public class PlayerController : MonoBehaviour
 {
+    // --- Public Parameters ---
+
     [Header("Movement")]
-    public float walkSpeed = 5f;
-    public float sprintSpeed = 8f;
-    public float crouchSpeed = 2f;
-    public float jumpHeight = 3f;
-    public float gravity = -9.81f;
+    public float moveSpeed = 5f;
+    public float jumpForce = 8f;
+    public LayerMask groundLayer;
+    public Transform groundCheck;
 
-    [Header("Crouch")]
-    public float standingHeight = 2f;
-    public float crouchHeight = 1f;
-    public float crouchTransitionSpeed = 10f;
+    [Header("Gravity Flip")]
+    public KeyCode flipKey = KeyCode.Space;
+    public KeyCode jumpKey = KeyCode.LeftControl; // Use a dedicated key for jump
+    public float globalGravity = 9.81f;           // Store the magnitude
 
-    [Header("Cameras (No Cinemachine)")]
-    public Camera firstPersonCamera;
-    public Camera thirdPersonCamera;
-    public KeyCode cameraSwapKey = KeyCode.V;
+    [Header("Cameras")]
+    public Camera thirdPersonCamera; // Used in Town (TPP)
+    public Camera sideViewCamera;    // Used in Cave (2.5D)
 
-    [Header("Keys")]
-    public KeyCode jumpKey = KeyCode.Space;
-    public KeyCode sprintKey = KeyCode.LeftShift;
-    public KeyCode crouchKey = KeyCode.LeftControl;
-
-    // Internals
-    private CharacterController controller;
-    private Camera activeCam;                 // cached active camera
-    private Vector3 velocity;
-    private float currentSpeed;
+    // --- Internals ---
+    private Rigidbody rb;
+    private bool isFlipped = false;   // True if walking on the ceiling
     private bool isGrounded;
-    private bool isSprinting;
-    private bool isCrouching;
-    private bool isFirstPerson = true;
+    private bool inCaveMode = false;  // True when using 2.5D/Side camera
+    private float horizontalInput;
+
+    // --- Setup ---
 
     void Awake()
     {
-        controller = GetComponent<CharacterController>();
-        if (!controller)
+        rb = GetComponent<Rigidbody>();
+        if (rb == null)
         {
-            Debug.LogError("CharacterController missing on Player.");
+            Debug.LogError("Rigidbody missing on Player. Cannot use gravity flip mechanic.");
         }
     }
 
     void Start()
     {
-        // Ensure controller has a sensible starting height
-        if (controller) controller.height = standingHeight;
+        // 1. Initial Setup
+        // Prevent player from tipping over when gravity changes
+        rb.freezeRotation = true;
+        
+        // Ensure starting gravity is downward
+        Physics.gravity = new Vector3(0, -globalGravity, 0);
 
-        // Pick initial camera safely
-        activeCam = (isFirstPerson ? firstPersonCamera : thirdPersonCamera);
-        if (activeCam == null)
-        {
-            // Last-resort fallback (can still be null if no camera is tagged)
-            activeCam = Camera.main;
-        }
-
-        SetCameraMode(isFirstPerson);
-
-        currentSpeed = walkSpeed;
-        Cursor.lockState = CursorLockMode.Locked;
+        // 2. Camera Setup (Start in TPP/Town mode)
+        SetCameraMode(false); // Start in Third Person (TPP)
     }
+
+    // --- Input & Update ---
 
     void Update()
     {
-        GroundCheck();
-        HandleInput();
-        MovePlayer();       // line ~80 in prior versions now safe
-        ApplyGravity();
-        HandleCameraSwap();
-        StateHandler();
-    }
+        // Input is checked here
+        horizontalInput = Input.GetAxis("Horizontal");
 
-    private void GroundCheck()
-    {
-        if (!controller) return;
-        isGrounded = controller.isGrounded;
-        if (isGrounded && velocity.y < 0f) velocity.y = -2f;
-    }
-
-    private void HandleInput()
-    {
-        isSprinting = Input.GetKey(sprintKey) && isGrounded && !isCrouching;
-
-        if (Input.GetKeyDown(crouchKey))
+        if (Input.GetKeyDown(flipKey))
         {
-            isCrouching = !isCrouching;
+            FlipGravity();
         }
 
         if (Input.GetKeyDown(jumpKey) && isGrounded)
         {
-            velocity.y = Mathf.Sqrt(jumpHeight * -2f * gravity);
+            HandleJump();
         }
     }
 
-    private void MovePlayer()
+    void FixedUpdate()
     {
-        if (!controller) return; // Guard against missing component
+        // Physics and movement application
+        GroundCheck();
+        HandleMovement();
+    }
 
-        float horizontal = Input.GetAxis("Horizontal");
-        float vertical   = Input.GetAxis("Vertical");
-        Vector3 inputDir = new Vector3(horizontal, 0f, vertical).normalized;
+    // --- Core Mechanics ---
 
-        // Safely get camera yaw; zero if no camera available
-        float camYaw = (activeCam != null) ? activeCam.transform.eulerAngles.y : 0f;
+    private void GroundCheck()
+    {
+        if (!rb || groundCheck == null) return;
 
-        if (inputDir.sqrMagnitude >= 0.01f)
+        // Check direction depends on whether we are flipped or not
+        // When Flipped: 'Ground' is UP relative to the world
+        Vector3 checkDirection = isFlipped ? transform.up : -transform.up; 
+        
+        // Use a small sphere cast/check to see if feet are touching the ground layer
+        // Raycast is more precise for 2D/2.5D setups than CheckSphere, but CheckSphere works fine.
+        isGrounded = Physics.CheckSphere(groundCheck.position, 0.2f, groundLayer);
+        
+        // Optional: Dampen residual vertical velocity when grounded
+        if (isGrounded && rb.linearVelocity.y * (isFlipped ? 1 : -1) < 0.1f)
         {
-            float targetAngle = Mathf.Atan2(inputDir.x, inputDir.z) * Mathf.Rad2Deg + camYaw;
-
-            // Only rotate avatar in third-person
-            if (!isFirstPerson)
-                transform.rotation = Quaternion.Euler(0f, targetAngle, 0f);
-
-            Vector3 moveDir = Quaternion.Euler(0f, targetAngle, 0f) * Vector3.forward;
-            controller.Move(moveDir.normalized * currentSpeed * Time.deltaTime);
+            // Only zero out if the velocity is still pulling them *away* from the ground
+            // rb.velocity = new Vector3(rb.velocity.x, 0f, 0f); // Be careful with this line!
         }
-
-        HandleCrouch();
     }
 
-    private void ApplyGravity()
+    private void HandleMovement()
     {
-        if (!controller) return;
-        velocity.y += gravity * Time.deltaTime;
-        controller.Move(velocity * Time.deltaTime);
-    }
+        if (!rb) return;
 
-    private void HandleCrouch()
-    {
-        if (!controller) return;
-
-        float targetHeight = isCrouching ? crouchHeight : standingHeight;
-        controller.height = Mathf.Lerp(controller.height, targetHeight, Time.deltaTime * crouchTransitionSpeed);
-
-        // Adjust FP camera height to match controller
-        if (isFirstPerson && firstPersonCamera != null)
+        // Determine the movement direction based on camera and cave state
+        Vector3 camForward = Vector3.forward;
+        Vector3 camRight = Vector3.right;
+        
+        // TPP/Town Mode: Use the camera's rotation for forward/back movement (standard 3D movement)
+        if (!inCaveMode && thirdPersonCamera != null)
         {
-            Vector3 camLocal = firstPersonCamera.transform.localPosition;
-            camLocal.y = controller.height - 0.2f;
-            firstPersonCamera.transform.localPosition = camLocal;
-        }
-    }
-
-    private void HandleCameraSwap()
-    {
-        if (Input.GetKeyDown(cameraSwapKey))
+            Transform camT = thirdPersonCamera.transform;
+            camForward = Vector3.ProjectOnPlane(camT.forward, Vector3.up).normalized;
+            camRight = Vector3.ProjectOnPlane(camT.right, Vector3.up).normalized;
+        } 
+        // 2.5D/Cave Mode: Lock movement to X-axis relative to the world
+        else if (inCaveMode)
         {
-            isFirstPerson = !isFirstPerson;
-            SetCameraMode(isFirstPerson);
+            camForward = Vector3.right; // treat X-axis as 'forward' movement
+            camRight = Vector3.zero;
         }
-    }
 
-    private void SetCameraMode(bool firstPerson)
-    {
-        // Enable/disable and cache active camera safely
-        if (firstPersonCamera != null) firstPersonCamera.gameObject.SetActive(firstPerson);
-        if (thirdPersonCamera  != null) thirdPersonCamera.gameObject.SetActive(!firstPerson);
+        // Calculate horizontal speed
+        Vector3 direction = camForward * horizontalInput;
 
-        activeCam = firstPerson ? firstPersonCamera : thirdPersonCamera;
+        // Apply movement velocity, preserving vertical velocity (which is handled by physics.gravity)
+        Vector3 targetVelocity = direction * moveSpeed;
+        rb.linearVelocity = new Vector3(targetVelocity.x, rb.linearVelocity.y, targetVelocity.z);
 
-        // Fallback if neither is assigned; try tagged MainCamera once
-        if (activeCam == null)
+        // Optional: Rotate player to face direction only in Town Mode
+        if (!inCaveMode && direction.magnitude > 0.1f)
         {
-            activeCam = Camera.main; // may still be null if no camera is tagged
+            Quaternion targetRotation = Quaternion.LookRotation(direction);
+            transform.rotation = Quaternion.Slerp(transform.rotation, targetRotation, Time.deltaTime * 10f);
         }
     }
 
-    private void StateHandler()
+    private void HandleJump()
     {
-        if (!isGrounded)
-            currentSpeed = walkSpeed; // no sprint/crouch in air
-        else if (isCrouching)
-            currentSpeed = crouchSpeed;
-        else if (isSprinting)
-            currentSpeed = sprintSpeed;
+        // Jump force is applied opposite the current gravity direction
+        Vector3 jumpDirection = isFlipped ? Vector3.down : Vector3.up; 
+
+        // Reset vertical velocity to ensure consistent jump height
+        rb.linearVelocity = new Vector3(rb.linearVelocity.x, 0, rb.linearVelocity.z);
+        
+        rb.AddForce(jumpDirection * jumpForce, ForceMode.Impulse);
+    }
+    
+    // --- THE CORE MECHANIC ---
+
+    public void FlipGravity()
+    {
+        // 1. Toggle the state
+        isFlipped = !isFlipped;
+
+        // 2. Flip the GLOBAL Gravity Vector
+        if (isFlipped)
+        {
+            Physics.gravity = new Vector3(0, globalGravity, 0); // Upward gravity
+        }
         else
-            currentSpeed = walkSpeed;
+        {
+            Physics.gravity = new Vector3(0, -globalGravity, 0); // Downward gravity
+        }
+
+        // 3. Flip the Player's orientation visually
+        // Flip around the X-axis (forward/back) by 180 degrees
+        float rotationAmount = 180f;
+        transform.rotation *= Quaternion.Euler(rotationAmount, 0, 0);
+
+        // 4. Clean up velocity to prevent weird artifacts
+        rb.linearVelocity = Vector3.zero;
+        rb.angularVelocity = Vector3.zero;
+
+        // Dev 3 Note: This is where the sound/VFX for the flip will be triggered.
+        Debug.Log("Gravity Flipped to: " + Physics.gravity);
+    }
+
+    // --- Camera & State Transitions ---
+
+    public void EnterCaveMode()
+    {
+        inCaveMode = true;
+        SetCameraMode(true); // Switch to Side/2.5D camera
+        // Optional: Reset player rotation to be upright relative to the current ground
+        // Note: The FlipGravity() function will be called immediately after this!
+    }
+
+    private void SetCameraMode(bool useSideView)
+    {
+        if (thirdPersonCamera != null) thirdPersonCamera.gameObject.SetActive(!useSideView);
+        if (sideViewCamera != null) sideViewCamera.gameObject.SetActive(useSideView);
     }
 }
